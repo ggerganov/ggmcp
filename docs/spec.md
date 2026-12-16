@@ -52,8 +52,8 @@ On by default, disabled with `--no-file-tools`:
 
 On by default, disabled with `--no-bash`:
 
-- `bash` — `/bin/sh -c` with a timeout, `command` required and `timeout`
-  optional; not confined by the root
+- `bash` — `/bin/sh -c`, or `cmd.exe /c` on Windows, with a timeout, `command`
+  required and `timeout` optional; not confined by the root
 
 ## Confinement
 
@@ -84,7 +84,8 @@ On by default, disabled with `--no-bash`:
 - A bad flag, an unusable root, an unreadable token source or a port already in use
   print `ggmcp: <problem>` to stderr and exit `2`
 - `SIGINT` and `SIGTERM` close the listener and exit `0`; `SIGPIPE` is ignored, so a
-  client that hangs up does not take the server with it
+  client that hangs up does not take the server with it. Windows has no signals:
+  Ctrl-C and the console close/logoff/shutdown events do the same
 - Unless `--quiet`, start up prints the endpoint, both backends, the session policy,
   the root, the authorization source, the alias, the instructions and the tools
 
