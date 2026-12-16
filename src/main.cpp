@@ -692,15 +692,18 @@ private:
 #ifdef _WIN32
         std::string full_cmd = "cmd.exe /c " + command;
 #else
-        std::string full_cmd = "/bin/sh -c '" + command + "'";
-#endif
-
-        // Escape single quotes in command
-        size_t pos = 0;
-        while ((pos = full_cmd.find("'", pos)) != std::string::npos) {
-            full_cmd = full_cmd.substr(0, pos) + "'\\''" + full_cmd.substr(pos + 1);
-            pos += 4;
+        // Use popen with proper command passing
+        // Escape the command for shell by wrapping in single quotes and escaping any single quotes
+        std::string escaped_cmd;
+        for (char c : command) {
+            if (c == '\'') {
+                escaped_cmd += "'\\''";
+            } else {
+                escaped_cmd += c;
+            }
         }
+        std::string full_cmd = "/bin/sh -c '" + escaped_cmd + "'";
+#endif
 
         // Use popen with timeout simulation
         FILE* pipe = popen(full_cmd.c_str(), "r");
