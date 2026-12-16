@@ -1,1 +1,1 @@
-Implement this project so that README.md and docs/spec.md are satisfied.
+Implement this project so that README.md and docs/spec.md are satisfied. When Windows testing is needed, use the `rtx-spark` MCP. Work in a new branch and do not look at any other branches or implementations in nearby worktrees - it's important that you do the full implementation from scratch without any prior knowledge of other attempts.
