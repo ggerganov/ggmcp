@@ -407,14 +407,16 @@ HttpTransport::HttpTransport(const Config& config, Core& core, const TokenStore&
 
     Impl* impl = impl_.get();
 
-    // SO_REUSEADDR alone: a restart over a socket in TIME_WAIT must work, and a
-    // port that is already serving must be refused rather than shared.
+    // SO_REUSEADDR alone on POSIX; SO_EXCLUSIVEADDRUSE on Windows, whose
+    // SO_REUSEADDR would otherwise let two listeners share one endpoint. A
+    // restart over a socket in TIME_WAIT must work, and a port that is already
+    // serving must be refused rather than shared.
 #ifdef _WIN32
     // httplib hands over a SOCKET (UINT_PTR) on Windows, an int elsewhere.
     impl->server.set_socket_options([](SOCKET sock) {
         const int one = 1;
-        ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one),
-                     sizeof(one));
+        ::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     reinterpret_cast<const char*>(&one), sizeof(one));
     });
 #else
     impl->server.set_socket_options([](int sock) {

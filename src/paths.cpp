@@ -233,8 +233,11 @@ bool write_all(int fd, const std::string& data, std::string& error) {
 
 #ifndef _WIN32
 constexpr int kFileMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+constexpr int kBinaryFlag = 0;
 #else
 constexpr int kFileMode = _S_IREAD | _S_IWRITE;
+// The CRT would otherwise translate every \n into \r\n on the way out.
+constexpr int kBinaryFlag = O_BINARY;
 #endif
 
 }  // namespace
@@ -259,7 +262,8 @@ bool write_file(const std::string& path, const std::string& data, std::string& e
 #else
     const std::string& temp_str = temp.string();
 #endif
-    const int fd = sys_open(temp_str.c_str(), O_WRONLY | O_CREAT | O_EXCL, kFileMode);
+    const int fd = sys_open(temp_str.c_str(), O_WRONLY | O_CREAT | O_EXCL | kBinaryFlag,
+                            kFileMode);
     if (fd < 0) {
         error = "cannot write \"" + path + "\": " + std::strerror(errno);
         return false;
@@ -310,7 +314,7 @@ bool append_file(const std::string& path, const std::string& data, std::string& 
         return false;
     }
 
-    const int fd = sys_open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, kFileMode);
+    const int fd = sys_open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | kBinaryFlag, kFileMode);
     if (fd < 0) {
         error = "cannot append to \"" + path + "\": " + std::strerror(errno);
         return false;
