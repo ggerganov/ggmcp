@@ -1,6 +1,12 @@
+#ifndef _WIN32
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <csignal>
+
+#include <windows.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -36,6 +42,7 @@ void on_signal(int) {
 }
 
 void install_signals() {
+#ifndef _WIN32
     struct sigaction action {};
     sigemptyset(&action.sa_mask);
     action.sa_handler = on_signal;
@@ -46,6 +53,20 @@ void install_signals() {
     ::signal(SIGTSTP, SIG_IGN);
     ::signal(SIGTTOU, SIG_IGN);
     ::signal(SIGTTIN, SIG_IGN);
+#else
+    // Ctrl-C and the close/logoff/shutdown controls all mean "stop serving".
+    ::signal(SIGINT, on_signal);
+    ::SetConsoleCtrlHandler(
+        [](DWORD type) -> BOOL {
+            if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT ||
+                type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+                on_signal(0);
+                return TRUE;
+            }
+            return FALSE;
+        },
+        TRUE);
+#endif
 }
 
 std::string joined(const std::vector<std::string>& items) {

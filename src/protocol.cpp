@@ -1,7 +1,11 @@
 #include "ggmcp/protocol.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <string>
@@ -93,6 +97,9 @@ std::string text_of(const Json& object, const char* key) {
 
 Core::Core(const Config& config, SessionStore& sessions, const ToolRegistry& tools)
     : config_(&config), sessions_(&sessions), tools_(&tools) {
+#ifdef _WIN32
+    wakeup_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+#else
     if (::pipe(wakeup_) != 0) {
         wakeup_[0] = wakeup_[1] = -1;
         return;
@@ -101,21 +108,30 @@ Core::Core(const Config& config, SessionStore& sessions, const ToolRegistry& too
         const int flags = ::fcntl(fd, F_GETFL, 0);
         if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+#endif
 }
 
 Core::~Core() {
+#ifdef _WIN32
+    if (wakeup_event_ != nullptr) ::CloseHandle(static_cast<HANDLE>(wakeup_event_));
+#else
     for (int fd : wakeup_) {
         if (fd >= 0) ::close(fd);
     }
+#endif
 }
 
 void Core::stop() {
     stopping_.store(true);
+#ifdef _WIN32
+    if (wakeup_event_ != nullptr) ::SetEvent(static_cast<HANDLE>(wakeup_event_));
+#else
     if (wakeup_[1] >= 0) {
         const char poke = 'x';
         const ssize_t ignored = ::write(wakeup_[1], &poke, 1);
         (void)ignored;
     }
+#endif
 }
 
 Json Core::server_info() const {

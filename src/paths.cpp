@@ -11,9 +11,17 @@
 #include <sstream>
 #include <system_error>
 
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 #include "ggmcp/config.hpp"
 #include "ggmcp/json.hpp"
@@ -22,11 +30,27 @@ namespace ggmcp {
 namespace fs = std::filesystem;
 
 std::string home_dir() {
+#ifdef _WIN32
+    if (const char* home = std::getenv("USERPROFILE")) {
+        if (*home) return std::string(home);
+    }
+#endif
     if (const char* home = std::getenv("HOME")) {
         if (*home) return std::string(home);
     }
     return std::string();
 }
+
+#ifdef _WIN32
+// The containment check compares '/'-separated strings; Windows hands back
+// '\'. Both separators work in every Win32 path API, so normalizing to '/'
+// keeps the comparison and the resolved path alike happy.
+void to_slashes(std::string& text) {
+    for (char& c : text) {
+        if (c == '\\') c = '/';
+    }
+}
+#endif
 
 PathPolicy PathPolicy::for_config(const Config& config) {
     PathPolicy policy;
@@ -36,8 +60,11 @@ PathPolicy PathPolicy::for_config(const Config& config) {
     std::error_code ec;
     fs::path root = fs::weakly_canonical(fs::path(config.fs_root), ec);
     std::string text = ec ? config.fs_root : root.string();
+#ifdef _WIN32
+    to_slashes(text);
+#endif
     if (text.empty()) text = "/";
-    while (text.size() > 1 && text.back() == '/') text.pop_back();
+    while (text.size() > 1 && (text.back() == '/' || text.back() == '\\')) text.pop_back();
     policy.root = text;
     return policy;
 }
@@ -73,7 +100,10 @@ bool PathPolicy::resolve(const std::string& requested, bool must_exist, std::str
         error = "cannot resolve \"" + requested + "\": " + ec.message();
         return false;
     }
-    const std::string text = canonical.string();
+    std::string text = canonical.string();
+#ifdef _WIN32
+    to_slashes(text);
+#endif
 
     if (confined && !contains(text)) {
         error = "\"" + requested + "\" is outside the root \"" + root + "\"";
@@ -148,10 +178,49 @@ std::string random_suffix() {
     return out.str();
 }
 
+int get_pid() {
+#ifdef _WIN32
+    return ::_getpid();
+#else
+    return static_cast<int>(::getpid());
+#endif
+}
+
+// The descriptor API under two names: the CRT prefixes its own with an
+// underscore. Everything below goes through these.
+int sys_open(const char* path, int flags, int mode) {
+#ifdef _WIN32
+    return ::_open(path, flags, mode);
+#else
+    return ::open(path, flags, mode);
+#endif
+}
+
+void sys_close(int fd) {
+#ifdef _WIN32
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+int sys_unlink(const char* path) {
+#ifdef _WIN32
+    return ::_unlink(path);
+#else
+    return ::unlink(path);
+#endif
+}
+
 bool write_all(int fd, const std::string& data, std::string& error) {
     std::size_t offset = 0;
     while (offset < data.size()) {
+#ifndef _WIN32
         const ssize_t written = ::write(fd, data.data() + offset, data.size() - offset);
+#else
+        const int written =
+            ::_write(fd, data.data() + offset, static_cast<unsigned int>(data.size() - offset));
+#endif
         if (written < 0) {
             if (errno == EINTR) continue;
             error = std::string("write failed: ") + std::strerror(errno);
@@ -161,6 +230,12 @@ bool write_all(int fd, const std::string& data, std::string& error) {
     }
     return true;
 }
+
+#ifndef _WIN32
+constexpr int kFileMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+#else
+constexpr int kFileMode = _S_IREAD | _S_IWRITE;
+#endif
 
 }  // namespace
 
@@ -176,31 +251,53 @@ bool write_file(const std::string& path, const std::string& data, std::string& e
 
     const fs::path temp =
         target.parent_path() / ("ggmcp-tmp-" + target.filename().string() + "." +
-                                std::to_string(static_cast<long>(::getpid())) + "." +
+                                std::to_string(static_cast<long>(get_pid())) + "." +
                                 random_suffix());
 
-    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+#ifdef _WIN32
+    const std::string temp_str = temp.u8string();
+#else
+    const std::string& temp_str = temp.string();
+#endif
+    const int fd = sys_open(temp_str.c_str(), O_WRONLY | O_CREAT | O_EXCL, kFileMode);
     if (fd < 0) {
         error = "cannot write \"" + path + "\": " + std::strerror(errno);
         return false;
     }
 
     bool ok = write_all(fd, data, error);
-    if (::fsync(fd) != 0) {
+#ifndef _WIN32
+    const bool synced = ::fsync(fd) == 0;
+#else
+    const bool synced = ::_commit(fd) == 0;
+#endif
+    if (!synced) {
         error = std::string("write failed: ") + std::strerror(errno);
         ok = false;
     }
-    ::close(fd);
+    sys_close(fd);
     if (!ok) {
-        ::unlink(temp.c_str());
+        sys_unlink(temp_str.c_str());
         return false;
     }
 
-    if (::rename(temp.c_str(), path.c_str()) != 0) {
-        error = "cannot replace \"" + path + "\": " + std::strerror(errno);
-        ::unlink(temp.c_str());
+#ifdef _WIN32
+    // std::filesystem::rename replaces an existing target on Windows; the CRT
+    // rename() refuses to.
+    std::error_code ren;
+    fs::rename(temp, path, ren);
+    if (ren) {
+        error = "cannot replace \"" + path + "\": " + ren.message();
+        sys_unlink(temp_str.c_str());
         return false;
     }
+#else
+    if (::rename(temp_str.c_str(), path.c_str()) != 0) {
+        error = "cannot replace \"" + path + "\": " + std::strerror(errno);
+        sys_unlink(temp_str.c_str());
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -213,14 +310,13 @@ bool append_file(const std::string& path, const std::string& data, std::string& 
         return false;
     }
 
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND,
-                          S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    const int fd = sys_open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, kFileMode);
     if (fd < 0) {
         error = "cannot append to \"" + path + "\": " + std::strerror(errno);
         return false;
     }
     const bool ok = write_all(fd, data, error);
-    ::close(fd);
+    sys_close(fd);
     return ok;
 }
 

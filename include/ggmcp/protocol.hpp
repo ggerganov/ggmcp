@@ -61,6 +61,11 @@ public:
     bool stopping() const { return stopping_.load(); }
     // A descriptor that turns readable when stop() was called, or -1.
     int wakeup() const { return wakeup_[0]; }
+#ifdef _WIN32
+    // A manual-reset event (HANDLE) that is signaled when stop() was called,
+    // or nullptr. Windows has no self-pipe, so stop() signals this instead.
+    void* wakeup_event() const { return wakeup_event_; }
+#endif
 
     Outcome handle_body(const std::string& body, const RequestEnvelope& env) const;
 
@@ -79,6 +84,9 @@ private:
     SessionStore* sessions_;
     const ToolRegistry* tools_;
     int wakeup_[2] = {-1, -1};
+#ifdef _WIN32
+    void* wakeup_event_ = nullptr;  // HANDLE: manual-reset, set by stop()
+#endif
     std::atomic<bool> stopping_{false};
 };
 

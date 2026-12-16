@@ -6,14 +6,23 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifndef _WIN32
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <windows.h>
+
+#include <atomic>
+#include <thread>
+#include <vector>
+#endif
 
 namespace ggmcp {
 namespace {
 
+#ifndef _WIN32
 void set_nonblocking(int fd) {
     const int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -43,8 +52,59 @@ void wait_a_bit(int fd, std::string& into, int wait_ms) {
     if (::poll(&pfd, 1, wait_ms) > 0) drain(fd, into);
 }
 
+#else  // _WIN32
+
+struct PipePair {
+    HANDLE read = nullptr;
+    HANDLE write = nullptr;
+};
+
+bool make_pipe(PipePair& pair) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;  // the child needs the write ends
+    return ::CreatePipe(&pair.read, &pair.write, &sa, 0) != 0;
+}
+
+void close_pair(PipePair& pair) {
+    if (pair.read != nullptr) ::CloseHandle(pair.read);
+    if (pair.write != nullptr) ::CloseHandle(pair.write);
+    pair.read = pair.write = nullptr;
+}
+
+// Reads the pipe to its end into `into`, then signals `done`. Runs on its own
+// thread: the parent must drain both streams while the child runs, or a full
+// pipe buffer deadlocks the child.
+void pump_pipe(HANDLE pipe, std::string& into, std::atomic<bool>& done) {
+    char buffer[65536];
+    DWORD got = 0;
+    while (::ReadFile(pipe, buffer, sizeof(buffer), &got, nullptr) && got > 0) {
+        into.append(buffer, got);
+    }
+    done.store(true);
+}
+
+std::string win_error(unsigned long code) {
+    char* message = nullptr;
+    const DWORD length = ::FormatMessageA(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, code, 0, reinterpret_cast<LPSTR>(&message), 0, nullptr);
+    std::string out;
+    if (length != 0 && message != nullptr) {
+        out.assign(message, length);
+        while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    }
+    ::LocalFree(message);
+    if (out.empty()) out = std::to_string(code);
+    return out;
+}
+
+#endif  // _WIN32
+
 }  // namespace
 
+#ifndef _WIN32
 ShellResult run_shell(const std::string& command, int timeout_seconds) {
     ShellResult result;
 
@@ -58,6 +118,8 @@ ShellResult run_shell(const std::string& command, int timeout_seconds) {
         result.error = std::string("pipe: ") + std::strerror(errno);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
         return result;
     }
 
@@ -176,5 +238,111 @@ ShellResult run_shell(const std::string& command, int timeout_seconds) {
     }
     return result;
 }
+
+#else  // _WIN32
+
+ShellResult run_shell(const std::string& command, int timeout_seconds) {
+    ShellResult result;
+
+    PipePair out;
+    PipePair err;
+    if (!make_pipe(out) || !make_pipe(err)) {
+        result.error = "pipe: CreatePipe failed (" + win_error(::GetLastError()) + ")";
+        close_pair(out);
+        close_pair(err);
+        return result;
+    }
+    // The child must not inherit the read ends, or the pumps never see EOF.
+    ::SetHandleInformation(out.read, HANDLE_FLAG_INHERIT, 0);
+    ::SetHandleInformation(err.read, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  0, nullptr);
+
+    STARTUPINFOW startup;
+    std::memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = nul_in != nullptr && nul_in != INVALID_HANDLE_VALUE
+                           ? nul_in
+                           : nullptr;
+    startup.hStdOutput = out.write;
+    startup.hStdError = err.write;
+
+    // The POSIX side runs `/bin/sh -c <command>`; the Windows analogue is the
+    // command interpreter. A command holding its own quotes keeps them: cmd
+    // takes the rest of the line as-is.
+    const std::string line = "cmd.exe /c " + command;
+    std::wstring wide(line.begin(), line.end());  // the source strings are ASCII-safe here
+    std::vector<wchar_t> argv(wide.begin(), wide.end());
+    argv.push_back(L'\0');
+
+    PROCESS_INFORMATION info;
+    std::memset(&info, 0, sizeof(info));
+    const BOOL created = ::CreateProcessW(
+        nullptr, argv.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+        &startup, &info);
+    if (nul_in != nullptr && nul_in != INVALID_HANDLE_VALUE) ::CloseHandle(nul_in);
+
+    if (!created) {
+        result.error = "cmd.exe: CreateProcess failed (" + win_error(::GetLastError()) + ")";
+        close_pair(out);
+        close_pair(err);
+        return result;
+    }
+    result.started = true;
+
+    // The parent keeps only the read ends; the child's copies of the write
+    // ends die with it, and then the pumps see EOF.
+    ::CloseHandle(out.write);
+    ::CloseHandle(err.write);
+    out.write = err.write = nullptr;
+
+    std::atomic<bool> out_done{false};
+    std::atomic<bool> err_done{false};
+    std::thread out_pump(pump_pipe, out.read, std::ref(result.out), std::ref(out_done));
+    std::thread err_pump(pump_pipe, err.read, std::ref(result.err), std::ref(err_done));
+
+    const int budget = timeout_seconds < 1 ? 1 : timeout_seconds;
+    const DWORD wait_ms = static_cast<DWORD>(static_cast<long long>(budget) * 1000);
+
+    if (::WaitForSingleObject(info.hProcess, wait_ms) == WAIT_TIMEOUT) {
+        result.timed_out = true;
+        // The POSIX side kills the whole process group; here the direct child
+        // goes, and anything it left behind loses its stdout handle only if it
+        // inherited it — a known, accepted limitation of this port.
+        ::TerminateProcess(info.hProcess, 127);
+    }
+    ::WaitForSingleObject(info.hProcess, INFINITE);
+
+    DWORD code = 0;
+    if (::GetExitCodeProcess(info.hProcess, &code)) {
+        result.exit_code = static_cast<int>(code);
+    }
+    ::CloseHandle(info.hProcess);
+    ::CloseHandle(info.hThread);
+
+    // Let the pumps finish; a stray grandchild holding a write end must not
+    // wedge the tool call, so give them a short grace period and detach.
+    const auto grace = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    auto join_or_detach = [&](std::thread& t, const std::atomic<bool>& done) {
+        while (!done.load() && std::chrono::steady_clock::now() < grace) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (done.load()) {
+            t.join();
+        } else {
+            t.detach();
+        }
+    };
+    join_or_detach(out_pump, out_done);
+    join_or_detach(err_pump, err_done);
+
+    close_pair(out);
+    close_pair(err);
+    return result;
+}
+
+#endif  // _WIN32
 
 }  // namespace ggmcp

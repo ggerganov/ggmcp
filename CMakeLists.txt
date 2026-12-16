@@ -30,6 +30,11 @@ add_library(ggmcp_core STATIC
 target_include_directories(ggmcp_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ggmcp_core PUBLIC ggmcp_vendor PRIVATE Threads::Threads)
 
+if(WIN32)
+    # The HTTP transport reaches for Winsock directly (SO_REUSEADDR).
+    target_link_libraries(ggmcp_core PUBLIC ws2_32)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU|AppleClang")
     target_compile_options(ggmcp_core PRIVATE -Wall -Wextra)
 endif()

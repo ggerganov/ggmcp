@@ -1,6 +1,11 @@
 #include "ggmcp/http.hpp"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -404,11 +409,20 @@ HttpTransport::HttpTransport(const Config& config, Core& core, const TokenStore&
 
     // SO_REUSEADDR alone: a restart over a socket in TIME_WAIT must work, and a
     // port that is already serving must be refused rather than shared.
+#ifdef _WIN32
+    // httplib hands over a SOCKET (UINT_PTR) on Windows, an int elsewhere.
+    impl->server.set_socket_options([](SOCKET sock) {
+        const int one = 1;
+        ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one),
+                     sizeof(one));
+    });
+#else
     impl->server.set_socket_options([](int sock) {
         const int one = 1;
         ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const void*>(&one),
                      sizeof(one));
     });
+#endif
     impl->server.set_keep_alive_max_count(64);
     impl->server.set_keep_alive_timeout(30);
     impl->server.set_payload_max_length(
@@ -448,8 +462,13 @@ HttpTransport::~HttpTransport() = default;
 
 bool HttpTransport::bind(std::string& error) {
     if (!impl_->server.bind_to_port(config_->host, config_->port)) {
+#ifdef _WIN32
+        error = "cannot bind " + config_->host + ":" + std::to_string(config_->port) + ": " +
+                "WSA error " + std::to_string(::WSAGetLastError());
+#else
         error = "cannot bind " + config_->host + ":" + std::to_string(config_->port) + ": " +
                 std::strerror(errno);
+#endif
         return false;
     }
     bound_ = true;
